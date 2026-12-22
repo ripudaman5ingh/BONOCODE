@@ -1440,6 +1440,27 @@ fn isolate_child(cmd: &mut Command) {
     }
 }
 
+/// Its own session, not just its own process group, so the child has no
+/// controlling terminal. An interactive shell that finds itself in a
+/// background group of a terminal stops until it is brought to the foreground,
+/// which never happens when Bonocode or `cargo test` was started from one.
+/// `isolate_child` cannot be combined with this: a group leader may not call
+/// `setsid`. The session leader's pid is still its group id, so `terminate`
+/// reaches the whole tree.
+#[cfg(unix)]
+fn isolate_child_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.env(HARNESS_PARENT_ENV, std::process::id().to_string());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn spawn_managed(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(windows)]
     {
@@ -2928,7 +2949,7 @@ fn load_unix_login_shell_env() -> HashMap<String, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    isolate_child(&mut cmd);
+    isolate_child_session(&mut cmd);
     let Ok(child) = cmd.spawn() else {
         return HashMap::new();
     };
@@ -3322,6 +3343,22 @@ mod tests {
             key == std::ffi::OsStr::new(HARNESS_PARENT_ENV)
                 && value == Some(std::ffi::OsStr::new(pid.as_str()))
         }));
+    }
+
+    /// Without its own session the login shell stops on SIGTTIN whenever
+    /// Bonocode was started from a terminal, and PATH falls back after 5 s.
+    #[test]
+    fn isolate_child_session_detaches_from_the_terminal() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        isolate_child_session(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn test process");
+        let pid = child.id() as i32;
+        let (session, group) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(session, pid);
+        assert_eq!(group, pid);
     }
 
     #[test]
